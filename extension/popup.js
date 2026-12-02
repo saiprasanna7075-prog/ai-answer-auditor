@@ -17,7 +17,7 @@ function refreshHealth() {
     badge.className = "badge ok";
     note.textContent = resp.data.has_env_key
       ? "Connected · GEMINI_API_KEY active from .env"
-      : "Connected · Enter your GEMINI_API_KEY below";
+      : "Connected · Free Local Mode active (add Gemini key for Gemini 2.5 Flash)";
   });
 }
 

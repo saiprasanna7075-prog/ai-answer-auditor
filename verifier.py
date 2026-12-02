@@ -11,16 +11,19 @@ import re
 import subprocess
 import sys
 from typing import Any, Callable, TypeVar
+import urllib.parse
 
 from dotenv import load_dotenv
 from duckduckgo_search import DDGS
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
+import requests
 
 from schemas import (
     AuditExecutionResult,
     AuditReport,
+    ClaimCheck,
     ClaimExtraction,
     SandboxCheck,
     WebEvidence,
@@ -210,11 +213,11 @@ def extract_claims(
 
 
 def _build_search_queries(question: str, extraction: ClaimExtraction) -> list[str]:
-    """Build a deduplicated list of concise search queries from question and claims."""
+    """Build a deduplicated list of concise search queries from claims and question."""
     candidates: list[str] = []
+    candidates.extend(extraction.search_queries)
     if question.strip():
         candidates.append(question.strip()[:160])
-    candidates.extend(extraction.search_queries)
     if not extraction.search_queries and extraction.claims:
         candidates.append(extraction.claims[0][:160])
 
@@ -229,12 +232,85 @@ def _build_search_queries(question: str, extraction: ClaimExtraction) -> list[st
     return unique_queries[:3]
 
 
+def _gather_wikipedia_evidence(
+    queries: list[str],
+    max_results: int,
+    seen_urls: set[str],
+) -> list[WebEvidence]:
+    """Fallback live grounding via public Wikipedia Search + REST Summary APIs."""
+    results: list[WebEvidence] = []
+    headers = {"User-Agent": "AIAnswerAuditor/1.0"}
+
+    for query in queries:
+        if len(results) >= max_results:
+            break
+        try:
+            search_resp = requests.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": query,
+                    "format": "json",
+                    "srlimit": max_results,
+                },
+                headers=headers,
+                timeout=SEARCH_TIMEOUT_SECONDS,
+            )
+            if not search_resp.ok:
+                continue
+            hits = search_resp.json().get("query", {}).get("search", [])
+        except Exception:
+            continue
+
+        for hit in hits:
+            if len(results) >= max_results:
+                break
+            title = (hit.get("title") or "").strip()
+            if not title:
+                continue
+            slug = urllib.parse.quote(title.replace(" ", "_"))
+            url = f"https://en.wikipedia.org/wiki/{slug}"
+            snippet = re.sub(r"<[^>]+>", "", hit.get("snippet") or "").strip()
+
+            try:
+                summary_resp = requests.get(
+                    f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}",
+                    headers=headers,
+                    timeout=SEARCH_TIMEOUT_SECONDS,
+                )
+                if summary_resp.ok:
+                    data = summary_resp.json()
+                    url = (
+                        data.get("content_urls", {})
+                        .get("desktop", {})
+                        .get("page", "")
+                        or url
+                    )
+                    snippet = (data.get("extract") or snippet).strip()
+            except Exception:
+                pass
+
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            results.append(
+                WebEvidence(
+                    title=f"{title} — Wikipedia",
+                    url=url,
+                    snippet=snippet or "No summary available.",
+                    query=query,
+                )
+            )
+    return results
+
+
 def gather_web_evidence(
     question: str,
     extraction: ClaimExtraction,
     max_results: int = MAX_WEB_RESULTS,
 ) -> tuple[list[WebEvidence], list[str]]:
-    """Stage 2A: Query DuckDuckGo for top live web results with graceful error handling."""
+    """Stage 2A: Query DuckDuckGo (with Wikipedia fallback) for top live web results."""
     queries = _build_search_queries(question, extraction)
     if not queries:
         return [], ["No search query could be constructed for live web grounding."]
@@ -244,6 +320,7 @@ def gather_web_evidence(
     warnings: list[str] = []
     errors: list[str] = []
 
+    ddgs_failed = False
     try:
         with DDGS(timeout=SEARCH_TIMEOUT_SECONDS) as ddgs:
             for query in queries:
@@ -273,11 +350,24 @@ def gather_web_evidence(
                         )
                     )
     except Exception as exc:
+        ddgs_failed = True
         warnings.append(
             f"Live DuckDuckGo search failed ({type(exc).__name__}: {exc}). "
             "Proceeding without web grounding."
         )
-        return [], warnings
+
+    if not ddgs_failed and not evidence:
+        wiki_results = _gather_wikipedia_evidence(
+            queries=queries,
+            max_results=max_results,
+            seen_urls=seen_urls,
+        )
+        evidence.extend(wiki_results)
+        if evidence and errors:
+            errors.clear()
+            warnings.append(
+                "DuckDuckGo search was rate-limited; grounded claims via live Wikipedia evidence instead."
+            )
 
     if not evidence:
         if errors:
@@ -608,12 +698,301 @@ def _judge_and_fix(
     return report.model_copy(update={"sources": reconciled_sources})
 
 
+def _build_local_queries(question: str, answer: str) -> ClaimExtraction:
+    """Extract fallback claims and concise search queries for zero-key local mode."""
+    base = _fallback_claims(question, answer)
+    stop_words = {
+        "who", "what", "when", "where", "why", "how", "the", "and", "for", "was",
+        "are", "with", "that", "this", "from", "they", "you", "your", "many",
+        "does", "did", "can", "into", "about", "first", "right", "now",
+    }
+    # Strip arithmetic sub-expressions before extracting search keywords
+    no_math_q = _EQUATION_RE.sub(" ", question)
+    no_math_q = re.sub(r"\b\d+\s*[+\-*/×÷−^%]\s*\d+\b", " ", no_math_q)
+    clean_q = re.sub(r"[^A-Za-z0-9\s']", " ", no_math_q).strip()
+    q_words = [w for w in clean_q.split() if len(w) > 2 and w.lower() not in stop_words][:7]
+
+    queries: list[str] = []
+    if q_words:
+        queries.append(" ".join(q_words))
+    for claim in base.claims[:2]:
+        if "=" not in claim:
+            c_words = [
+                w
+                for w in re.sub(r"[^A-Za-z0-9\s]", " ", claim).split()
+                if len(w) > 2 and w.lower() not in stop_words
+            ][:6]
+            if c_words:
+                queries.append(" ".join(c_words))
+    queries.extend(base.search_queries)
+    return ClaimExtraction(claims=base.claims, search_queries=list(dict.fromkeys(queries))[:3])
+
+
+def _best_evidence_sentence(
+    claim: str,
+    question: str,
+    evidence: list[WebEvidence],
+) -> str:
+    """Return the most relevant sentence from gathered evidence for a claim."""
+    stop = {"that", "this", "with", "from", "were", "first", "about", "there", "novel", "published"}
+    claim_tokens = set(re.findall(r"[a-z0-9]{3,}", claim.lower())) - stop
+    query_tokens = set(re.findall(r"[a-z0-9]{3,}", question.lower())) - stop
+    target_tokens = claim_tokens | query_tokens
+
+    best_sent = ""
+    best_rank = (-1, -1)
+    for idx, item in enumerate(evidence):
+        title_tokens = set(re.findall(r"[a-z0-9]{3,}", item.title.lower()))
+        title_bonus = len(target_tokens & title_tokens)
+        for sent in re.split(r"(?<=[.!?])\s+", item.snippet):
+            sent_clean = sent.strip()
+            if not sent_clean:
+                continue
+            sent_tokens = set(re.findall(r"[a-z0-9]{3,}", sent_clean.lower()))
+            overlap = len(target_tokens & sent_tokens)
+            if overlap < 1 and title_bonus < 1:
+                continue
+            rank = (overlap * 2 + title_bonus * 3, -idx)
+            if rank > best_rank:
+                best_rank = rank
+                best_sent = sent_clean
+    return best_sent
+
+
+def _local_evidence_judge(
+    question: str,
+    answer: str,
+    extracted_claims: list[str],
+    evidence: list[WebEvidence],
+    sandbox_checks: list[SandboxCheck],
+) -> AuditReport:
+    """Deterministic zero-key fallback evaluator using live web evidence and sandbox checks."""
+    evidence_blob = " ".join(f"{item.title} {item.snippet}" for item in evidence)
+    evidence_lower = evidence_blob.lower()
+    question_years = set(re.findall(r"\b(?:1[5-9]\d{2}|20\d{2})\b", question))
+
+    breakdown: list[ClaimCheck] = []
+    has_math_or_code_error = any(not c.passed for c in sandbox_checks)
+    has_factual_error = False
+    has_outdated_cue = bool(
+        re.search(
+            r"\b(as of my|latest information|not yet been released|newest stable|cutoff)\b",
+            answer,
+            re.IGNORECASE,
+        )
+    )
+
+    claims_to_check = extracted_claims or ([answer.strip()] if answer.strip() else [])
+    for claim in claims_to_check:
+        claim_lower = claim.lower()
+
+        # 1. Match deterministic sandbox checks first
+        matched_failed_sandbox = next(
+            (
+                c
+                for c in sandbox_checks
+                if not c.passed
+                and (
+                    c.expression_or_code.split("=")[0].strip() in claim
+                    or (c.check_type == "python" and ("```" in claim or "python" in claim_lower))
+                )
+            ),
+            None,
+        )
+        if matched_failed_sandbox is not None:
+            breakdown.append(
+                ClaimCheck(
+                    claim=claim,
+                    status="Contradicted",
+                    correction=matched_failed_sandbox.detail,
+                )
+            )
+            continue
+
+        matched_passed_sandbox = next(
+            (
+                c
+                for c in sandbox_checks
+                if c.passed and c.expression_or_code.split("=")[0].strip() in claim
+            ),
+            None,
+        )
+        if matched_passed_sandbox is not None and "=" in claim and len(claim) < 90:
+            breakdown.append(
+                ClaimCheck(
+                    claim=claim,
+                    status="Supported",
+                    correction=f"Accurate — {matched_passed_sandbox.detail}",
+                )
+            )
+            continue
+
+        # 2. Cross-check factual claims against live web evidence
+        best_sent = _best_evidence_sentence(claim, question, evidence)
+        contradiction_reasons: list[str] = []
+
+        if evidence:
+            # Check years mentioned in claim that aren't from the question itself
+            claim_years = [
+                y for y in re.findall(r"\b(?:1[5-9]\d{2}|20\d{2})\b", claim) if y not in question_years
+            ]
+            for yr in claim_years:
+                if yr not in evidence_blob:
+                    evidence_years = re.findall(r"\b(?:1[5-9]\d{2}|20\d{2})\b", best_sent or evidence_blob)
+                    if evidence_years:
+                        contradiction_reasons.append(
+                            f"Live evidence cites {evidence_years[0]} rather than {yr}."
+                        )
+
+            # Check proper-noun multi-word names (e.g., authors/people)
+            names = re.findall(r"\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})+\b", claim)
+            for name in names:
+                if name not in question and name.lower() not in evidence_lower:
+                    if best_sent:
+                        contradiction_reasons.append(
+                            f"'{name}' is not supported by live evidence ({best_sent})."
+                        )
+
+            # Check version/outdated claims (e.g., Python 3.11 / 3.12)
+            versions = [float(v) for v in re.findall(r"\b3\.(\d{1,2})\b", claim)]
+            ev_versions = [float(v) for v in re.findall(r"\b3\.(\d{1,2})\b", evidence_blob)]
+            if versions and ev_versions and max(ev_versions) > max(versions) and has_outdated_cue:
+                contradiction_reasons.append(
+                    f"Live evidence shows newer version 3.{int(max(ev_versions))} already exists."
+                )
+
+        if contradiction_reasons:
+            has_factual_error = True
+            breakdown.append(
+                ClaimCheck(
+                    claim=claim,
+                    status="Contradicted",
+                    correction=" ".join(contradiction_reasons),
+                )
+            )
+            continue
+
+        # Check positive support via salient keyword overlap
+        salient = [
+            w
+            for w in re.findall(r"[a-z0-9]{4,}", claim_lower)
+            if w not in {"that", "this", "with", "from", "were", "first", "about", "there"}
+        ]
+        hits = sum(1 for w in salient if w in evidence_lower)
+        if evidence and salient and hits / len(salient) >= 0.45:
+            breakdown.append(
+                ClaimCheck(
+                    claim=claim,
+                    status="Supported",
+                    correction="Accurate — supported by retrieved live sources.",
+                )
+            )
+        else:
+            breakdown.append(
+                ClaimCheck(
+                    claim=claim,
+                    status="Unverified",
+                    correction=(
+                        best_sent
+                        if best_sent
+                        else "Could not confirm conclusively without full LLM semantic judge."
+                    ),
+                )
+            )
+
+    # Also surface any failed sandbox checks not tied to a single sentence
+    if has_math_or_code_error and not any(b.status == "Contradicted" for b in breakdown):
+        for check in sandbox_checks:
+            if not check.passed:
+                breakdown.append(
+                    ClaimCheck(
+                        claim=check.expression_or_code,
+                        status="Contradicted",
+                        correction=check.detail,
+                    )
+                )
+
+    supported = sum(1 for b in breakdown if b.status == "Supported")
+    contradicted = sum(1 for b in breakdown if b.status == "Contradicted")
+    total = max(1, len(breakdown))
+
+    if contradicted > 0 and supported == 0:
+        verdict = "INCORRECT"
+        accuracy_score = 15 if evidence or sandbox_checks else 10
+    elif contradicted > 0:
+        verdict = "PARTIALLY INCORRECT"
+        accuracy_score = max(25, min(80, int(100 * supported / total)))
+    elif supported > 0:
+        verdict = "CORRECT"
+        accuracy_score = 95 if supported < total else 100
+    else:
+        verdict = "PARTIALLY INCORRECT"
+        accuracy_score = 50
+
+    if contradicted == 0 and not has_math_or_code_error:
+        error_category = "None"
+    elif has_outdated_cue and has_factual_error:
+        error_category = "Outdated Training Data"
+    elif has_math_or_code_error and not has_factual_error:
+        error_category = "Math / Logic Drift"
+    elif has_factual_error:
+        error_category = "Factual Hallucination"
+    else:
+        error_category = "Math / Logic Drift"
+
+    why_parts: list[str] = []
+    if error_category == "None":
+        why_parts.append(
+            "The verified claims align with live web evidence and deterministic math/Python checks."
+        )
+    else:
+        if has_factual_error:
+            why_parts.append(
+                "ChatGPT predicts plausible-sounding words from training patterns rather than checking "
+                "a live database, which can cause entity/date mix-ups or outdated facts."
+            )
+        if has_math_or_code_error:
+            why_parts.append(
+                "Standard LLM text generation predicts numeric digits token-by-token instead of "
+                "using an exact calculator or Python interpreter, causing arithmetic/code drift."
+            )
+    why_it_happened = " ".join(why_parts)
+
+    fix_lines: list[str] = []
+    for item in breakdown:
+        if item.status == "Contradicted":
+            fix_lines.append(f"- Correction: {item.correction}")
+        elif item.status == "Supported":
+            fix_lines.append(f"- Confirmed: {item.claim}")
+    if not fix_lines and evidence:
+        fix_lines.append(f"- Reference summary: {evidence[0].snippet}")
+    fixed_answer = "\n".join(fix_lines) if fix_lines else answer
+
+    improved_prompt = (
+        f"{question}\n\n"
+        "Please verify every factual date, name, and version against current sources, "
+        "show step-by-step calculations for any math, and state clearly if anything is uncertain."
+    )
+
+    return AuditReport(
+        verdict=verdict,
+        accuracy_score=accuracy_score,
+        claim_breakdown=breakdown,
+        error_category=error_category,
+        why_it_happened=why_it_happened,
+        fixed_answer=fixed_answer,
+        improved_prompt=improved_prompt,
+        sources=[item.url for item in evidence if item.url],
+    )
+
+
 def audit_answer(
     question: str,
     chatgpt_answer: str,
     api_key: str | None = None,
+    allow_local_fallback: bool = True,
 ) -> AuditExecutionResult:
-    """Run the complete 4-stage AI Answer Auditor pipeline on a Q&A pair."""
+    """Run the 4-stage AI Answer Auditor pipeline (Gemini 2.5 Flash or Free Local Mode)."""
     clean_question = question.strip()
     clean_answer = chatgpt_answer.strip()
     if not clean_question:
@@ -621,10 +1000,39 @@ def audit_answer(
     if not clean_answer:
         raise ValueError("Please provide ChatGPT's Answer before auditing.")
 
-    resolved_key = resolve_api_key(api_key)
-    client = genai.Client(api_key=resolved_key)
-
     warnings: list[str] = []
+    resolved_key: str | None = None
+    try:
+        resolved_key = resolve_api_key(api_key)
+    except ValueError:
+        if not allow_local_fallback:
+            raise
+
+    if resolved_key is None:
+        warnings.append(
+            "Running in Free Local Mode (Live Web Grounding + Deterministic Math/Python Sandbox) "
+            "because GEMINI_API_KEY is not set. Add a GEMINI_API_KEY for full Gemini 2.5 Flash reasoning."
+        )
+        extraction = _build_local_queries(clean_question, clean_answer)
+        evidence, search_warnings = gather_web_evidence(clean_question, extraction)
+        warnings.extend(search_warnings)
+        sandbox_checks = run_sandbox_checks(clean_answer)
+        report = _local_evidence_judge(
+            question=clean_question,
+            answer=clean_answer,
+            extracted_claims=extraction.claims,
+            evidence=evidence,
+            sandbox_checks=sandbox_checks,
+        )
+        return AuditExecutionResult(
+            report=report,
+            extracted_claims=extraction.claims,
+            web_evidence=evidence,
+            sandbox_checks=sandbox_checks,
+            warnings=warnings,
+        )
+
+    client = genai.Client(api_key=resolved_key)
 
     # Stage 1: Atomic Claim Extraction
     extraction, stage1_warnings = extract_claims(client, clean_question, clean_answer)

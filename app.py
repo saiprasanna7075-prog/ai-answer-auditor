@@ -192,12 +192,15 @@ def _render_sidebar() -> str:
                 if override_key.strip():
                     api_key = override_key.strip()
         else:
-            st.warning("`GEMINI_API_KEY` not found in `.env`.")
+            st.info(
+                "No `GEMINI_API_KEY` in `.env` — **Free Local Mode** is active "
+                "(Live Web + Math/Python Sandbox). Add a key below anytime for Gemini 2.5 Flash."
+            )
             api_key = st.text_input(
-                "Enter GEMINI_API_KEY",
+                "Optional GEMINI_API_KEY",
                 type="password",
                 key="sidebar_api_key",
-                help="Get a free API key from Google AI Studio.",
+                help="Get a free API key from Google AI Studio for full Gemini 2.5 Flash reasoning.",
             ).strip()
 
         st.divider()
@@ -396,17 +399,13 @@ def main() -> None:
 
         if not question or not answer:
             st.error("Please enter both the **Original Question** and **ChatGPT's Answer**.")
-        elif not api_key:
-            st.error(
-                "Missing `GEMINI_API_KEY`. Add it to your `.env` file or enter it in the sidebar."
-            )
         else:
-            with st.spinner("Running 4-stage audit (claims, live search, sandbox, Gemini judge)..."):
+            with st.spinner("Running 4-stage audit (claims, live search, sandbox, judge)..."):
                 try:
                     result = audit_answer(
                         question=question,
                         chatgpt_answer=answer,
-                        api_key=api_key,
+                        api_key=api_key or None,
                     )
                     st.session_state["audited_question"] = question
                     st.session_state["audited_answer"] = answer

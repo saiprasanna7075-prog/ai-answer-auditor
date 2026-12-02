@@ -51,7 +51,7 @@ AI chatbots often sound confident even when they hallucinate facts, use outdated
 
 ### Prerequisites
 - **Python 3.10+**
-- A free **Google Gemini API key** from [Google AI Studio](https://aistudio.google.com/apikey)
+- *(Optional)* A free **Google Gemini API key** from [Google AI Studio](https://aistudio.google.com/apikey) — the app also includes a **Free Local Mode** (live web grounding + deterministic math/Python sandbox) that works immediately with **no API key**.
 
 ### Option A: Windows One-Click Setup & Launch
 1. Double-click **`start_auditor.bat`** (or run `.\start_auditor.bat` in PowerShell).

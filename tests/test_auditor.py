@@ -128,18 +128,40 @@ class AuditorPipelineTests(unittest.TestCase):
         )
         self.assertEqual(len(result.web_evidence), 1)
 
+    def test_zero_key_local_fallback_mode(self) -> None:
+        fake_ddg_results = [
+            {
+                "title": "Nineteen Eighty-Four - Wikipedia",
+                "href": "https://en.wikipedia.org/wiki/Nineteen_Eighty-Four",
+                "body": "Nineteen Eighty-Four is a dystopian novel by George Orwell published in 1949.",
+            }
+        ]
+        with (
+            patch("verifier.resolve_api_key", side_effect=ValueError("missing")),
+            patch("verifier.DDGS") as mock_ddgs,
+        ):
+            mock_ddgs.return_value.__enter__.return_value.text.return_value = fake_ddg_results
+            result = audit_answer(
+                question="Who wrote 1984 and what is 24 * 17?",
+                chatgpt_answer="Aldous Huxley wrote 1984 in 1952. Also 24 * 17 = 418.",
+            )
+        self.assertEqual(result.report.verdict, "INCORRECT")
+        self.assertTrue(any("Free Local Mode" in w for w in result.warnings))
+        self.assertTrue(any(c.status == "Contradicted" for c in result.report.claim_breakdown))
+        self.assertTrue(any(c.check_type == "math" and not c.passed for c in result.sandbox_checks))
+
     def test_fastapi_endpoints(self) -> None:
         client = TestClient(api.app)
         health_resp = client.get("/health")
         self.assertEqual(health_resp.status_code, 200)
         self.assertEqual(health_resp.json()["status"], "ok")
 
-        with patch("verifier.resolve_api_key", side_effect=ValueError("GEMINI_API_KEY is missing.")):
-            missing_key_resp = client.post(
+        with patch("api.audit_answer", side_effect=ValueError("Missing Question")):
+            bad_req_resp = client.post(
                 "/api/audit",
                 json={"question": "What is 2+2?", "answer": "5", "chatbot": "ChatGPT"},
             )
-            self.assertEqual(missing_key_resp.status_code, 400)
+            self.assertEqual(bad_req_resp.status_code, 400)
 
         fake = AuditExecutionResult(
             report=AuditReport(

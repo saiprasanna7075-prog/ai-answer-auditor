@@ -49,6 +49,7 @@ class HealthResponse(BaseModel):
 
     status: str
     has_env_key: bool
+    mode: str
 
 
 def _has_valid_env_key() -> bool:
@@ -60,7 +61,12 @@ def _has_valid_env_key() -> bool:
 @app.get("/health", response_model=HealthResponse)
 async def health() -> HealthResponse:
     """Return service health and whether GEMINI_API_KEY is configured in .env."""
-    return HealthResponse(status="ok", has_env_key=_has_valid_env_key())
+    has_key = _has_valid_env_key()
+    return HealthResponse(
+        status="ok",
+        has_env_key=has_key,
+        mode="gemini" if has_key else "local_fallback",
+    )
 
 
 @app.post("/api/audit", response_model=AuditExecutionResult)
