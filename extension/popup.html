@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>AI Answer Auditor</title>
+  <style>
+    body {
+      width: 360px;
+      margin: 0;
+      padding: 14px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: #0f172a;
+      background: #f8fafc;
+      font-size: 13px;
+    }
+    h1 {
+      font-size: 16px;
+      margin: 0 0 4px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .muted { color: #64748b; font-size: 12px; margin-bottom: 10px; }
+    .card {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .status-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 600;
+    }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 700;
+    }
+    .badge.ok { background: #dcfce7; color: #166534; }
+    .badge.err { background: #fee2e2; color: #991b1b; }
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 4px 0;
+    }
+    label { font-weight: 600; font-size: 12.5px; }
+    input[type="password"], input[type="text"], textarea {
+      width: 100%;
+      box-sizing: border-box;
+      border: 1px solid #cbd5e1;
+      border-radius: 7px;
+      padding: 7px 9px;
+      font-size: 12.5px;
+      margin-top: 4px;
+      font-family: inherit;
+    }
+    .btn-row { display: flex; gap: 6px; margin-top: 8px; }
+    button {
+      flex: 1;
+      border: none;
+      border-radius: 7px;
+      padding: 8px 10px;
+      font-weight: 600;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+    .btn-primary { background: #2563eb; color: #fff; }
+    .btn-primary:hover { background: #1d4ed8; }
+    .btn-secondary { background: #e2e8f0; color: #0f172a; }
+    .btn-secondary:hover { background: #cbd5e1; }
+    .note { font-size: 11.5px; color: #475569; margin-top: 6px; }
+    #audit-feedback { margin-top: 8px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1>🔍 AI Answer Auditor</h1>
+  <div class="muted">Direct verification for ChatGPT, Claude, Gemini, Perplexity &amp; any chatbot</div>
+
+  <div class="card">
+    <div class="status-row">
+      <span>Local Verifier API</span>
+      <span id="backend-badge" class="badge err">Checking...</span>
+    </div>
+    <div class="note" id="backend-note">Connecting to http://127.0.0.1:8765</div>
+  </div>
+
+  <div class="card">
+    <div class="toggle-row">
+      <label for="auto-audit">Auto-Audit New Replies</label>
+      <input type="checkbox" id="auto-audit" />
+    </div>
+    <div class="toggle-row">
+      <label for="enable-site">Enable Detector on This Site</label>
+      <input type="checkbox" id="enable-site" />
+    </div>
+    <div class="note" id="site-host-label">Site: —</div>
+  </div>
+
+  <div class="card">
+    <label for="api-key-input">Gemini API Key (if not in .env)</label>
+    <input type="password" id="api-key-input" placeholder="AIza..." />
+    <div class="btn-row">
+      <button class="btn-secondary" id="save-settings">Save Settings</button>
+    </div>
+    <div class="note" id="save-status"></div>
+  </div>
+
+  <div class="card">
+    <div class="status-row" style="margin-bottom: 6px;">
+      <span>Quick Audit (Current Chat / Manual)</span>
+      <button class="btn-secondary" id="grab-latest" style="flex:0; padding:4px 8px; font-size:11px;">Grab Latest</button>
+    </div>
+    <textarea id="quick-question" rows="2" placeholder="Question asked..."></textarea>
+    <textarea id="quick-answer" rows="3" placeholder="Chatbot answer..."></textarea>
+    <div class="btn-row">
+      <button class="btn-primary" id="run-quick-audit">Audit &amp; Show Report</button>
+    </div>
+    <div id="audit-feedback"></div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
